@@ -69,7 +69,7 @@ MFLASH_NVME_FN inline void fill_rw(
     __gm__
 #endif
     Command& cmd, uint8_t opcode, uint16_t cid, uint32_t nsid, uint64_t dma,
-    uint64_t block, uint32_t lbas)
+    uint64_t block, uint32_t lbas, bool disable_fua = false)
 {
     cmd.opcode = opcode;
     cmd.cid = cid;
@@ -77,7 +77,7 @@ MFLASH_NVME_FN inline void fill_rw(
     cmd.prp1 = dma;
     cmd.slba = block * lbas;
     cmd.nlb = uint16_t(lbas - 1);
-    cmd.control = opcode == kWrite ? kForceUnitAccess : 0;
+    cmd.control = (opcode == kWrite && !disable_fua) ? kForceUnitAccess : 0;
 }
 #undef MFLASH_NVME_FN
 static_assert(sizeof(Command) == 64 && sizeof(Completion) == 16);

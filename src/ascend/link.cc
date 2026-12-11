@@ -236,6 +236,7 @@ int open_link(const LinkOptions& options, const mflashkv_urma_endpoint& wire,
     if (!rc)
         rc = import_target(*c, source, image.endpoint.tpn);
     image.max_polls = options.max_polls;
+    image.link.disable_fua = options.disable_fua ? 1u : 0u;
     if (!rc && aclrtMemcpy(storage, sizeof(image), &image, sizeof(image), ACL_MEMCPY_HOST_TO_DEVICE))
         rc = -EIO;
     if (rc) {
@@ -272,5 +273,30 @@ int close_link(IoLink* link)
     delete c;
     link->connection = nullptr;
     return 0;
+}
+int find_npu_eid(unsigned physical_device, const char* pattern, char* out, size_t out_bytes)
+{
+    if (!pattern || !pattern[0] || !out || out_bytes < INET6_ADDRSTRLEN)
+        return -EINVAL;
+    RaInfo info{NETWORK_OFFLINE, physical_device};
+    unsigned count = 0;
+    if (RaGetDevEidInfoNum(info, &count))
+        return -EIO;
+    if (!count)
+        return -ENODEV;
+    std::unique_ptr<HccpDevEidInfo[]> entries(new (std::nothrow) HccpDevEidInfo[count]);
+    if (!entries)
+        return -ENOMEM;
+    if (RaGetDevEidInfoList(info, entries.get(), &count))
+        return -EIO;
+    char ip[INET6_ADDRSTRLEN]{};
+    for (unsigned i = 0; i < count; ++i) {
+        if (inet_ntop(AF_INET6, entries[i].eid.raw, ip, sizeof(ip)) && std::strstr(ip, pattern)) {
+            std::strncpy(out, ip, out_bytes - 1);
+            out[out_bytes - 1] = '\0';
+            return 0;
+        }
+    }
+    return -ENODEV;
 }
 } // namespace mflashkv::ascend

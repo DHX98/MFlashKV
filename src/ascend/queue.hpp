@@ -1,6 +1,7 @@
 #pragma once
 #include "mflashkv/batch.hpp"
 #include "mflashkv/nvme.hpp"
+#include <cstddef>
 
 namespace mflashkv::ascend {
 constexpr unsigned depth = 256;
@@ -18,11 +19,19 @@ struct Geometry {
     uint64_t slot_dma[depth];
 };
 
-// Private per-link state. The staging and readback areas are local UDMA operands.
+// Private per-link state. All mutable ring state sits before `staging` so a single
+// targeted cache-line range covers cross-launch AIV core migration coherency.
 struct Link {
-    Geometry geometry;
-    uint32_t tail, head, phase, next_cid;
-    uint32_t batch_count, count, base_cid, opcode, fault;
+    uint32_t tail, head, sq_head, phase;
+    uint32_t batch_count, submitted, completed, inflight;
+    uint32_t opcode, fault, error_count, disable_fua;
+    uint32_t free_head, free_tail, free_count, reserved_hdr;
+    uint16_t free_ring[depth];
+    uint32_t slot_req_idx[depth];
+    uint8_t slot_busy[depth];
+    uint8_t slot_gen[depth];
+    // End of mutable header (offsetof(Link, geometry))
+    alignas(64) Geometry geometry;
     alignas(64) nvme::Command staging[depth];
     alignas(64) nvme::Completion snapshot[depth];
     Doorbell doorbell;

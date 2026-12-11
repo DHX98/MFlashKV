@@ -4,6 +4,7 @@
 #include <acl/acl_rt.h>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 
 namespace mflashkv::ascend {
 struct Connection;
@@ -15,6 +16,14 @@ struct LinkOptions {
     uint64_t first_block = 0;
     uint64_t block_count = 0;         // zero selects the remainder of the namespace
     uint32_t max_polls = 100000;      // stale NVMe CQ polls per wave
+    bool disable_fua = false;         // opt-in FUA bypass for volatile KV caches
+};
+
+struct alignas(64) LinkProgress {
+    uint32_t completed;               // pages retired during this poll_batches call
+    uint32_t remaining;               // total pages still not retired in current batch
+    uint32_t errors;                  // cumulative NVMe/transport errors in current batch
+    uint32_t fault;                   // non-zero if transport faulted
 };
 
 struct IoLink {
@@ -25,25 +34,24 @@ struct IoLink {
     IoLink& operator=(const IoLink&) = delete;
 };
 
-// The caller initializes ACLSHMEM and selects the corresponding ACL device.
-// Each link borrows link_storage_bytes() bytes of 64-byte-aligned symmetric
-// HBM until close_link succeeds. Payload pages also come from symmetric HBM.
-// The target and CPU URMA device must be on this host. Calls return 0 / -errno.
 size_t link_storage_bytes();
+// Find the first NPU EID on physical_device matching substring pattern.
+[[nodiscard]] int find_npu_eid(unsigned physical_device, const char* pattern,
+                               char* out, size_t out_bytes);
 [[nodiscard]] int open_link(const LinkOptions&, const mflashkv_urma_endpoint&,
                             void* registered_link_storage, IoLink*);
-// Complete device work and retire graph references before closing.
-// -EIO from close_link retains CPU URMA resources for a retry. If open_link
-// fails with link.connection set, use close_link to finish cleanup.
-// kProcessExitRequired from open_link or close_link means HCCP teardown failed.
-// Keep symmetric HBM and the target registrations alive until process exit.
 inline constexpr int kProcessExitRequired = -EOWNERDEAD;
 [[nodiscard]] int close_link(IoLink*);
 
-// One AIV worker per link. Use the same ordered stream for submit and finish.
-// A read transfers each payload after its successful NVMe completion.
+// One AIV worker per link. Use the same ordered stream for submit and finish/poll.
 [[nodiscard]] int submit_batches(const IoBatch* batches, uint32_t num_batches,
                                  aclrtStream stream, Operation op);
 [[nodiscard]] int finish_batches(const IoBatch* batches, uint32_t num_batches,
                                  aclrtStream stream);
+// Non-spinning sliding-window poll: retires ready CQEs, pulls completed read pages,
+// refills freed NVMe SQ slots, writes per-link LinkProgress, and exits immediately
+// so AIV cores remain free for concurrent NPU compute (MIX_AIC / FIA).
+[[nodiscard]] int poll_batches(const IoBatch* batches, uint32_t num_batches,
+                               uint32_t max_polls, LinkProgress* progress,
+                               aclrtStream stream);
 } // namespace mflashkv::ascend

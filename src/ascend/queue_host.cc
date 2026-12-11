@@ -14,7 +14,14 @@ int initialize_link(Link& image, const Geometry& g, uint16_t first_cid)
     image = {};
     image.geometry = g;
     image.phase = 1;
-    image.next_cid = first_cid;
+    image.free_head = 0;
+    image.free_tail = depth - 1;
+    image.free_count = depth - 1;
+    for (unsigned i = 0; i < depth - 1; ++i)
+        image.free_ring[i] = static_cast<uint16_t>(i);
+    const uint8_t init_gen = static_cast<uint8_t>(first_cid % 255u);
+    for (unsigned i = 0; i < depth; ++i)
+        image.slot_gen[i] = init_gen;
     return 0;
 }
 } // namespace mflashkv::ascend
