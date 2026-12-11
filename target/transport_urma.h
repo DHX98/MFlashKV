@@ -46,14 +46,15 @@ static int urma_region(struct kt_target *t,u32 eid_index,unsigned int index,void
     r->token=cfg.token_value.token;r->addr=(uintptr_t)address;r->bytes=bytes;
     return 0;
 }
-static int transport_prepare(struct kt_target *t,const char *target_hca)
+static int transport_prepare_ex(struct kt_target *t,const char *target_hca,const char *eid_text)
 {
     union ubcore_eid eid;
     size_t sq_bytes=(size_t)t->ep.depth*64;
     unsigned int i;
     int ret,eid_index;
     void *db;
-    if(!urma_eid || !in6_pton(urma_eid,-1,eid.raw,-1,NULL))return -EINVAL;
+    if(!target_hca || !target_hca[0] || !eid_text || !eid_text[0])return -EINVAL;
+    if(!in6_pton(eid_text,-1,eid.raw,-1,NULL))return -EINVAL;
     t->ubdev=ubcore_get_device_by_eid(&eid,UBCORE_TRANSPORT_UB);
     if(!t->ubdev)return -ENODEV;
     if(strcmp(t->ubdev->dev_name,target_hca))return -ENODEV;
@@ -112,7 +113,54 @@ static long urma_prepare_ioctl(unsigned long arg)
     t=&targets[r->index][r->qid-1];
     if(!t->ssd || created[r->index]!=queue_count){ret=-ENODEV;goto out;}
     if(t->state || transport_prepared(t)){ret=-EBUSY;goto out;}
-    ret=transport_prepare(t,nssd_hcas?ssd_hcas[r->index]:hca);
+    ret=transport_prepare_ex(t,nssd_hcas?ssd_hcas[r->index]:hca,urma_eid);
+    if(ret){t->state=MFLASHKV_FAULTED;goto out;}
+    r->state=target_state(t);r->registered_segments=t->registered;r->endpoint=t->urma_ep;
+    if(copy_to_user((void __user *)arg,r,sizeof(*r)))ret=-EFAULT;
+out:
+    mutex_unlock(&target_lock);
+free:
+    kfree(r);return ret;
+}
+static int reset_urma_queue(unsigned int index,struct kt_target *t)
+{
+    struct kt_target *controller=&targets[index][0];
+    int ret;
+    ret=transport_stop(t);
+    if(ret)return ret;
+    ret=delete_io_queues(controller,t);
+    if(ret)return ret;
+    memset(t->queues,0,t->queue_bytes);
+    ret=create_io_queues(controller,t);
+    if(ret)return ret;
+    t->state=0;
+    return 0;
+}
+static long urma_prepare_ex_ioctl(unsigned long arg)
+{
+    struct mflashkv_urma_prepare_ex_request *r;
+    struct kt_target *t;
+    const char *target_hca;
+    const char *target_eid;
+    int ret=0;
+    r=memdup_user((void __user *)arg,sizeof(*r));
+    if(IS_ERR(r))return PTR_ERR(r);
+    if(r->index>=nbdfs || !r->qid || r->qid>queue_count ||
+       (r->flags & ~MFLASHKV_URMA_FLAG_RESET)){ret=-EINVAL;goto free;}
+    r->hca_name[sizeof(r->hca_name)-1]='\0';
+    r->eid_str[sizeof(r->eid_str)-1]='\0';
+    mutex_lock(&target_lock);
+    if(lifecycle!=READY){ret=-ENODEV;goto out;}
+    t=&targets[r->index][r->qid-1];
+    if(!t->ssd || created[r->index]!=queue_count){ret=-ENODEV;goto out;}
+    if(t->state || transport_prepared(t)) {
+        if(!(r->flags & MFLASHKV_URMA_FLAG_RESET)){ret=-EBUSY;goto out;}
+        ret=reset_urma_queue(r->index,t);
+        if(ret){t->state=MFLASHKV_FAULTED;goto out;}
+    }
+    target_hca=r->hca_name[0]?r->hca_name:(nssd_hcas?ssd_hcas[r->index]:hca);
+    target_eid=r->eid_str[0]?r->eid_str:urma_eid;
+    ret=transport_prepare_ex(t,target_hca,target_eid);
     if(ret){t->state=MFLASHKV_FAULTED;goto out;}
     r->state=target_state(t);r->registered_segments=t->registered;r->endpoint=t->urma_ep;
     if(copy_to_user((void __user *)arg,r,sizeof(*r)))ret=-EFAULT;
