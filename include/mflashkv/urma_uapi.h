@@ -29,3 +29,14 @@ struct mflashkv_urma_request {
     struct mflashkv_urma_endpoint endpoint;
 };
 #define MFLASHKV_URMA_PREPARE _IOC(_IOC_READ | _IOC_WRITE, 'G', 6, 0)
+
+#define MFLASHKV_URMA_FLAG_RESET (1U << 0)
+
+struct mflashkv_urma_prepare_ex_request {
+    __u32 index, qid, state, registered_segments;
+    __u32 flags, reserved;
+    char hca_name[64];
+    char eid_str[64];
+    struct mflashkv_urma_endpoint endpoint;
+};
+#define MFLASHKV_URMA_PREPARE_EX _IOC(_IOC_READ | _IOC_WRITE, 'G', 7, 0)

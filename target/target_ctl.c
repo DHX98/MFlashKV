@@ -31,15 +31,15 @@ static int write_endpoint(int fd, const void *endpoint, size_t size)
     return 0;
 }
 
-static void target_ioctl(unsigned cmd, void *request, const char *path,
-                         const void *endpoint, size_t size)
+static void target_ioctl_opts(unsigned cmd, void *request, const char *path,
+                              const void *endpoint, size_t size, int overwrite)
 {
     int fd = open("/dev/mflashkv_target", O_RDWR | O_CLOEXEC);
     if (fd < 0) fail("open target");
     int output = -1;
     if (path) {
-        /* Each exported capability gets a new private file before PREPARE. */
-        output = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        int flags = O_CREAT | O_WRONLY | O_CLOEXEC | (overwrite ? O_TRUNC : O_EXCL);
+        output = open(path, flags, 0600);
         if (output < 0) fail("create endpoint");
     }
     int error = 0;
@@ -47,40 +47,79 @@ static void target_ioctl(unsigned cmd, void *request, const char *path,
     if (ioctl(fd, cmd, request) < 0) {
         error = errno;
     } else if (output >= 0) {
-        action = cmd == MFLASHKV_URMA_PREPARE ? "write endpoint (stop target before retry)" : "write endpoint";
+        action = (cmd == MFLASHKV_URMA_PREPARE || cmd == MFLASHKV_URMA_PREPARE_EX)
+                     ? "write endpoint (stop target or pass --reset before retry)"
+                     : "write endpoint";
         error = write_endpoint(output, endpoint, size);
     }
     if (output >= 0 && close(output) < 0 && !error)
         error = errno;
     close(fd);
     if (error) {
-        if (path) unlink(path);
+        if (path && !overwrite) unlink(path);
         errno = error;
         fail(action);
     }
 }
 
-static int prepare_urma(unsigned int index, unsigned int qid, const char *path)
+static void target_ioctl(unsigned cmd, void *request, const char *path,
+                         const void *endpoint, size_t size)
 {
-    struct mflashkv_urma_request request = {.index = index, .qid = qid};
-    target_ioctl(MFLASHKV_URMA_PREPARE, &request, path, &request.endpoint, sizeof(request.endpoint));
-    printf("index=%u qid=%u depth=%u registered_segments=%u\n",
-           index, qid, request.endpoint.nvme.depth, request.registered_segments);
+    target_ioctl_opts(cmd, request, path, endpoint, size, 0);
+}
+
+static int prepare_urma_ex(unsigned int index, unsigned int qid, const char *path,
+                           const char *eid_str, const char *hca_name, int reset)
+{
+    if (!eid_str && !hca_name && !reset) {
+        struct mflashkv_urma_request request = {.index = index, .qid = qid};
+        target_ioctl(MFLASHKV_URMA_PREPARE, &request, path, &request.endpoint, sizeof(request.endpoint));
+        printf("index=%u qid=%u depth=%u registered_segments=%u\n",
+               index, qid, request.endpoint.nvme.depth, request.registered_segments);
+        return 0;
+    }
+    struct mflashkv_urma_prepare_ex_request request = {
+        .index = index,
+        .qid = qid,
+        .flags = reset ? MFLASHKV_URMA_FLAG_RESET : 0U,
+    };
+    if (eid_str && strlen(eid_str) >= sizeof(request.eid_str)) {
+        fprintf(stderr, "EID string too long\n");
+        return 2;
+    }
+    if (hca_name && strlen(hca_name) >= sizeof(request.hca_name)) {
+        fprintf(stderr, "HCA name too long\n");
+        return 2;
+    }
+    if (eid_str) snprintf(request.eid_str, sizeof(request.eid_str), "%s", eid_str);
+    if (hca_name) snprintf(request.hca_name, sizeof(request.hca_name), "%s", hca_name);
+    target_ioctl_opts(MFLASHKV_URMA_PREPARE_EX, &request, path, &request.endpoint,
+                      sizeof(request.endpoint), reset);
+    printf("index=%u qid=%u depth=%u registered_segments=%u reset=%d hca=%s\n",
+           index, qid, request.endpoint.nvme.depth, request.registered_segments,
+           reset, hca_name ? hca_name : "<default>");
     return 0;
 }
 int main(int argc,char **argv)
 {
     struct mflashkv_request r={};unsigned cmd;
-    if(argc<3){fprintf(stderr,"target_ctl stop INDEX | query|prepare|connect INDEX QID [metadata.bin] | prepare-urma INDEX QID ENDPOINT\n");return 2;}
+    if(argc<3){fprintf(stderr,"target_ctl stop INDEX | query|prepare|connect INDEX QID [metadata.bin] | prepare-urma [--reset] INDEX QID ENDPOINT [EID [HCA]]\n");return 2;}
+    if(!strcmp(argv[1],"prepare-urma")) {
+        int reset=0,argp=2;
+        if(argp<argc && !strcmp(argv[argp],"--reset")){reset=1;argp++;}
+        if(argc-argp<3 || argc-argp>5)return 2;
+        unsigned int idx=parse_id(argv[argp],0,MFLASHKV_MAX_TARGETS-1);
+        unsigned int qid=parse_id(argv[argp+1],1,MFLASHKV_QPS);
+        const char *out=argv[argp+2];
+        const char *eid=(argc-argp>=4)?argv[argp+3]:NULL;
+        const char *hca_arg=(argc-argp>=5)?argv[argp+4]:NULL;
+        return prepare_urma_ex(idx,qid,out,eid,hca_arg,reset);
+    }
     r.index=parse_id(argv[2],0,MFLASHKV_MAX_TARGETS-1);
     if(!strcmp(argv[1],"stop"))cmd=MFLASHKV_STOP;
     else {
         if(argc<4)return 2;
         r.qid=parse_id(argv[3],1,MFLASHKV_QPS);
-        if(!strcmp(argv[1],"prepare-urma")) {
-            if(argc!=5)return 2;
-            return prepare_urma(r.index,r.qid,argv[4]);
-        }
         if(!strcmp(argv[1],"query"))cmd=MFLASHKV_QUERY;
         else if(!strcmp(argv[1],"prepare"))cmd=MFLASHKV_PREPARE;
         else if(!strcmp(argv[1],"connect"))cmd=MFLASHKV_CONNECT;

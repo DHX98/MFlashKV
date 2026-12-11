@@ -270,6 +270,18 @@ static int create_io_queues(struct kt_target *controller,struct kt_target *q)
     /* On failure the controller may still own the CQ: STOP must precede unmap. */
     return admin_submit(controller,&cmd);
 }
+static int delete_io_queues(struct kt_target *controller,struct kt_target *q)
+{
+    struct nvme_command cmd={};
+    int ret;
+    cmd.delete_queue.opcode=nvme_admin_delete_sq;
+    cmd.delete_queue.qid=cpu_to_le16(q->ep.qid);
+    ret=admin_submit(controller,&cmd);if(ret)return ret;
+    memset(&cmd,0,sizeof(cmd));
+    cmd.delete_queue.opcode=nvme_admin_delete_cq;
+    cmd.delete_queue.qid=cpu_to_le16(q->ep.qid);
+    return admin_submit(controller,&cmd);
+}
 static int nvme_start(struct kt_target *t,unsigned int index)
 {
     struct pci_dev *pdev=NULL;
@@ -559,6 +571,7 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
 #endif
 #elif defined(MFLASHKV_TARGET_URMA)
     if(cmd==MFLASHKV_URMA_PREPARE)return urma_prepare_ioctl(arg);
+    if(cmd==MFLASHKV_URMA_PREPARE_EX)return urma_prepare_ex_ioctl(arg);
     if(cmd==MFLASHKV_PREPARE || cmd==MFLASHKV_CONNECT)return -EOPNOTSUPP;
 #endif
     if(cmd==MFLASHKV_SET_HBM) {
