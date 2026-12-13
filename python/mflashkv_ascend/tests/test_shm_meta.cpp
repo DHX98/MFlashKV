@@ -203,11 +203,79 @@ static void test_multithread_concurrent_stress() {
     std::printf("PASS test_multithread_concurrent_stress\n");
 }
 
+
+static void test_multi_disk_independent_lba_and_pin_isolation() {
+    std::string base = unique_shm("mdisk");
+    {
+        // 2 disks, each holds exactly 200 blocks (2 extents of 100 blocks per disk).
+        MultiDiskShmMetaClient client(base, kDefaultStartBlock + 200, 2, true);
+        std::vector<KeyHash128> d0_keys, d1_keys;
+        for (int i = 0; i < 200 && (d0_keys.size() < 4 || d1_keys.size() < 4); ++i) {
+            std::string s = "mdisk_key_" + std::to_string(i);
+            KeyHash128 h = hash_key128(s.data(), s.size());
+            if (select_disk_for_hash(h, 2) == 0 && d0_keys.size() < 4) d0_keys.push_back(h);
+            else if (select_disk_for_hash(h, 2) == 1 && d1_keys.size() < 4) d1_keys.push_back(h);
+        }
+        assert(d0_keys.size() == 4 && d1_keys.size() == 4);
+
+        // Put 2 keys on disk 0 and 2 keys on disk 1 in a single mixed batch.
+        KeyHash128 batch1[4] = {d0_keys[0], d1_keys[0], d0_keys[1], d1_keys[1]};
+        uint32_t nb[4] = {100, 100, 100, 100};
+        uint8_t disks1[4] = {9, 9, 9, 9};
+        int64_t lbas1[4] = {-1, -1, -1, -1};
+        uint32_t ep1[kMaxDisks]{};
+        client.alloc_put_batch(batch1, nb, 4, disks1, lbas1, ep1);
+        assert(disks1[0] == 0 && disks1[2] == 0);
+        assert(disks1[1] == 1 && disks1[3] == 1);
+        // Each disk starts independently at kDefaultStartBlock (no shared LBA space!).
+        assert(lbas1[0] == static_cast<int64_t>(kDefaultStartBlock));
+        assert(lbas1[1] == static_cast<int64_t>(kDefaultStartBlock));
+        assert(lbas1[2] == static_cast<int64_t>(kDefaultStartBlock + 100));
+        assert(lbas1[3] == static_cast<int64_t>(kDefaultStartBlock + 100));
+        uint8_t ok1[4] = {1, 1, 1, 1};
+        client.commit_put_batch(batch1, ok1, 4, ep1);
+
+        // Pin d0_keys[0] on disk 0, leave disk 1 completely unpinned.
+        uint8_t gd[1] = {9};
+        int64_t glba[1] = {-1};
+        uint32_t gnb[1] = {0};
+        client.lookup_get_batch(&d0_keys[0], 1, gd, glba, gnb);
+        assert(gd[0] == 0 && glba[0] == lbas1[0] && gnb[0] == 100);
+        assert(client.disk(0).region()->pinned_readers_total.load() == 1);
+        assert(client.disk(1).region()->pinned_readers_total.load() == 0);
+
+        // Insert d0_keys[2] (evicts unpinned d0_keys[1], keeps pinned d0_keys[0])
+        // and d1_keys[2] (evicts on disk 1 independently).
+        KeyHash128 batch2[2] = {d0_keys[2], d1_keys[2]};
+        uint32_t nb2[2] = {100, 100};
+        uint8_t disks2[2] = {9, 9};
+        int64_t lbas2[2] = {-1, -1};
+        uint32_t ep2[kMaxDisks]{};
+        client.alloc_put_batch(batch2, nb2, 2, disks2, lbas2, ep2);
+        assert(disks2[0] == 0 && lbas2[0] == lbas1[2]);
+        assert(disks2[1] == 1 && lbas2[1] >= static_cast<int64_t>(kDefaultStartBlock));
+        uint8_t ok2[2] = {1, 1};
+        client.commit_put_batch(batch2, ok2, 2, ep2);
+
+        int ex[4] = {0, 0, 0, 0};
+        KeyHash128 check[4] = {d0_keys[0], d0_keys[1], d0_keys[2], d1_keys[2]};
+        client.exists_batch(check, 4, ex);
+        assert(ex[0] == 1 && ex[1] == 0 && ex[2] == 1 && ex[3] == 1);
+
+        client.release_get_batch(&d0_keys[0], 1);
+        assert(client.disk(0).region()->pinned_readers_total.load() == 0);
+    }
+    cleanup_shm(base + "_d0");
+    cleanup_shm(base + "_d1");
+    std::printf("PASS test_multi_disk_independent_lba_and_pin_isolation\n");
+}
+
 int main() {
     test_basic_lifecycle_and_pin_unpin();
     test_eviction_skips_pinned_active_readers();
     test_sigkill_shard_lock_recovery();
     test_multithread_concurrent_stress();
-    std::printf("ALL 4 SHM METADATA TESTS PASSED!\n");
+    test_multi_disk_independent_lba_and_pin_isolation();
+    std::printf("ALL 5 SHM METADATA TESTS PASSED!\n");
     return 0;
 }

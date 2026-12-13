@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,6 +32,7 @@ constexpr uint64_t kDefaultMaxBlocks = 850000000ULL;
 constexpr uint32_t kMaxFreeNodes = 524288;
 constexpr uint32_t kNumSizeBuckets = 32;
 constexpr uint32_t kMaxWorkers = 16;
+constexpr uint32_t kMaxDisks = 8;
 
 constexpr uint32_t kStateEmpty = 0;
 constexpr uint32_t kStateInflight = 1;
@@ -963,6 +965,174 @@ private:
     std::string shm_name_;
     int fd_ = -1;
     ShmRegion* reg_ = nullptr;
+};
+
+
+inline uint32_t select_disk_for_hash(const KeyHash128& h, uint32_t num_disks) {
+    return (num_disks <= 1u) ? 0u : static_cast<uint32_t>(h.h2 % num_disks);
+}
+
+// Per-disk independent POSIX SHM index and LBA allocator manager.
+// When num_disks == 1, uses shm_name directly (100% compatible with single-disk SHM).
+// When num_disks > 1, creates shm_name + "_d<idx>" per disk so each SSD owns an
+// isolated LBA space, robust shard locks, active_readers pin table, and CLOCK evictor.
+class MultiDiskShmMetaClient {
+public:
+    MultiDiskShmMetaClient(const std::string& shm_name = "/mflashkv_meta",
+                           uint64_t max_blocks_per_disk = kDefaultMaxBlocks,
+                           uint32_t num_disks = 1,
+                           bool reset = false)
+        : shm_name_(shm_name), num_disks_(num_disks) {
+        if (num_disks_ == 0 || num_disks_ > kMaxDisks) {
+            throw std::invalid_argument("num_disks must be in [1, " + std::to_string(kMaxDisks) + "]");
+        }
+        disks_.reserve(num_disks_);
+        for (uint32_t d = 0; d < num_disks_; ++d) {
+            std::string name = (num_disks_ == 1u) ? shm_name_ : (shm_name_ + "_d" + std::to_string(d));
+            disks_.push_back(std::make_unique<ShmMetaClient>(name, max_blocks_per_disk, reset));
+        }
+    }
+
+    uint32_t num_disks() const { return num_disks_; }
+    const std::string& shm_name() const { return shm_name_; }
+    ShmMetaClient& disk(uint32_t d) { return *disks_.at(d); }
+    const ShmMetaClient& disk(uint32_t d) const { return *disks_.at(d); }
+    ShmRegion* primary_region() const { return disks_.empty() ? nullptr : disks_[0]->region(); }
+
+    void close() {
+        for (auto& d : disks_) {
+            if (d) d->close();
+        }
+    }
+
+    void clear() {
+        for (auto& d : disks_) d->clear();
+    }
+
+    void reset_stats() {
+        for (auto& d : disks_) d->reset_stats();
+    }
+
+    void exists_batch(const KeyHash128* hashes, size_t n, int* out_exists) {
+        if (n == 0) return;
+        if (num_disks_ == 1u) {
+            disks_[0]->exists_batch(hashes, n, out_exists);
+            return;
+        }
+        std::vector<size_t> orig[kMaxDisks];
+        std::vector<KeyHash128> sub_h[kMaxDisks];
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t d = select_disk_for_hash(hashes[i], num_disks_);
+            orig[d].push_back(i);
+            sub_h[d].push_back(hashes[i]);
+        }
+        for (uint32_t d = 0; d < num_disks_; ++d) {
+            if (orig[d].empty()) continue;
+            std::vector<int> sub_out(orig[d].size(), 0);
+            disks_[d]->exists_batch(sub_h[d].data(), sub_h[d].size(), sub_out.data());
+            for (size_t k = 0; k < orig[d].size(); ++k) out_exists[orig[d][k]] = sub_out[k];
+        }
+    }
+
+    void lookup_get_batch(const KeyHash128* hashes, size_t n,
+                          uint8_t* out_disks, int64_t* out_lbas, uint32_t* out_nblocks) {
+        if (n == 0) return;
+        if (num_disks_ == 1u) {
+            std::memset(out_disks, 0, n);
+            disks_[0]->lookup_get_batch(hashes, n, out_lbas, out_nblocks);
+            return;
+        }
+        std::vector<size_t> orig[kMaxDisks];
+        std::vector<KeyHash128> sub_h[kMaxDisks];
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t d = select_disk_for_hash(hashes[i], num_disks_);
+            orig[d].push_back(i);
+            sub_h[d].push_back(hashes[i]);
+        }
+        for (uint32_t d = 0; d < num_disks_; ++d) {
+            if (orig[d].empty()) continue;
+            std::vector<int64_t> sub_lbas(orig[d].size(), -1);
+            std::vector<uint32_t> sub_nb(orig[d].size(), 0);
+            disks_[d]->lookup_get_batch(sub_h[d].data(), sub_h[d].size(), sub_lbas.data(), sub_nb.data());
+            for (size_t k = 0; k < orig[d].size(); ++k) {
+                size_t idx = orig[d][k];
+                out_disks[idx] = static_cast<uint8_t>(d);
+                out_lbas[idx] = sub_lbas[k];
+                if (out_nblocks) out_nblocks[idx] = sub_nb[k];
+            }
+        }
+    }
+
+    void release_get_batch(const KeyHash128* hashes, size_t n) {
+        if (n == 0) return;
+        if (num_disks_ == 1u) {
+            disks_[0]->release_get_batch(hashes, n);
+            return;
+        }
+        std::vector<KeyHash128> sub_h[kMaxDisks];
+        for (size_t i = 0; i < n; ++i) {
+            sub_h[select_disk_for_hash(hashes[i], num_disks_)].push_back(hashes[i]);
+        }
+        for (uint32_t d = 0; d < num_disks_; ++d) {
+            if (!sub_h[d].empty()) disks_[d]->release_get_batch(sub_h[d].data(), sub_h[d].size());
+        }
+    }
+
+    void alloc_put_batch(const KeyHash128* hashes, const uint32_t* nblocks, size_t n,
+                         uint8_t* out_disks, int64_t* out_lbas, uint32_t out_epochs[kMaxDisks]) {
+        std::memset(out_epochs, 0, sizeof(uint32_t) * kMaxDisks);
+        if (n == 0) return;
+        if (num_disks_ == 1u) {
+            std::memset(out_disks, 0, n);
+            out_epochs[0] = disks_[0]->alloc_put_batch(hashes, nblocks, n, out_lbas);
+            return;
+        }
+        std::vector<size_t> orig[kMaxDisks];
+        std::vector<KeyHash128> sub_h[kMaxDisks];
+        std::vector<uint32_t> sub_nb[kMaxDisks];
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t d = select_disk_for_hash(hashes[i], num_disks_);
+            orig[d].push_back(i);
+            sub_h[d].push_back(hashes[i]);
+            sub_nb[d].push_back(nblocks[i]);
+        }
+        for (uint32_t d = 0; d < num_disks_; ++d) {
+            if (orig[d].empty()) continue;
+            std::vector<int64_t> sub_lbas(orig[d].size(), -1);
+            out_epochs[d] = disks_[d]->alloc_put_batch(sub_h[d].data(), sub_nb[d].data(), sub_h[d].size(), sub_lbas.data());
+            for (size_t k = 0; k < orig[d].size(); ++k) {
+                size_t idx = orig[d][k];
+                out_disks[idx] = static_cast<uint8_t>(d);
+                out_lbas[idx] = sub_lbas[k];
+            }
+        }
+    }
+
+    void commit_put_batch(const KeyHash128* hashes, const uint8_t* ok_flags, size_t n,
+                          const uint32_t epochs[kMaxDisks]) {
+        if (n == 0) return;
+        if (num_disks_ == 1u) {
+            disks_[0]->commit_put_batch(hashes, ok_flags, n, epochs[0]);
+            return;
+        }
+        std::vector<KeyHash128> sub_h[kMaxDisks];
+        std::vector<uint8_t> sub_ok[kMaxDisks];
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t d = select_disk_for_hash(hashes[i], num_disks_);
+            sub_h[d].push_back(hashes[i]);
+            sub_ok[d].push_back(ok_flags[i]);
+        }
+        for (uint32_t d = 0; d < num_disks_; ++d) {
+            if (!sub_h[d].empty()) {
+                disks_[d]->commit_put_batch(sub_h[d].data(), sub_ok[d].data(), sub_h[d].size(), epochs[d]);
+            }
+        }
+    }
+
+private:
+    std::string shm_name_;
+    uint32_t num_disks_ = 1;
+    std::vector<std::unique_ptr<ShmMetaClient>> disks_;
 };
 
 } // namespace mflashkv_shm
